@@ -1,0 +1,304 @@
+# SINGLE CELL: Configure Kaggle, download brain MRI dataset from Kaggle, then run the training pipeline.
+# Paste and run in Colab. Assumes you uploaded kaggle.json to /content (use left Files panel -> Upload).
+
+# ---------- USER CONFIG ----------
+# If you know the exact Kaggle dataset slug (owner/dataset-name), set it here, e.g.:
+# "shivamserafin/brain-mri-images-for-brain-tumor-detection" or "nermin/brain-mri-images-for-brain-tumor-detection"
+# If left empty, the script will search Kaggle for likely matches and attempt to download the first suitable one.
+KAGGLE_DATASET_SLUG = ""  # <--- set if you know it; otherwise leave empty to auto-search
+
+# Other hyperparams
+IMAGE_SIZE = (128, 128)
+BATCH_SIZE = 32
+EPOCHS = 12
+RANDOM_SEED = 42
+TARGET_DIR = "/content/brain-mri-images-for-brain-tumor-detection"
+# -----------------------------------
+
+import os, stat, zipfile, sys, time
+from pathlib import Path
+
+# Install kaggle if missing
+!pip install -q kaggle
+
+# Move kaggle.json into ~/.kaggle and set permissions
+KAGGLE_JSON_SRC = "/content/kaggle.json"
+KAGGLE_JSON_DST = os.path.expanduser("~/.kaggle/kaggle.json")
+
+if os.path.exists(KAGGLE_JSON_SRC):
+    os.makedirs(os.path.dirname(KAGGLE_JSON_DST), exist_ok=True)
+    import shutil
+    shutil.copy(KAGGLE_JSON_SRC, KAGGLE_JSON_DST)
+    os.chmod(KAGGLE_JSON_DST, stat.S_IRUSR | stat.S_IWUSR)  # 600 perms
+    print("kaggle.json installed to ~/.kaggle/kaggle.json")
+else:
+    print("WARNING: /content/kaggle.json not found. Upload kaggle.json to /content and re-run this cell.")
+    raise FileNotFoundError("/content/kaggle.json not found. Upload it via Colab Files panel and re-run.")
+
+# Use Kaggle API to search & download dataset
+from kaggle.api.kaggle_api_extended import KaggleApi
+api = KaggleApi()
+api.authenticate()
+
+def download_dataset_by_slug(slug, target="/content", unzip=True, force=False):
+    """Download and extract kaggle dataset given slug 'owner/slug'"""
+    print("Downloading dataset:", slug)
+    target_path = os.path.join(target, os.path.basename(slug))
+    if os.path.exists(target_path) and not force:
+        print("Target already exists:", target_path)
+    try:
+        api.dataset_download_files(slug, path=target, unzip=unzip, quiet=False)
+    except Exception as e:
+        print("Error downloading dataset:", e)
+        return False
+    return True
+
+# If user provided slug, try it first
+downloaded = False
+if KAGGLE_DATASET_SLUG:
+    try:
+        downloaded = download_dataset_by_slug(KAGGLE_DATASET_SLUG, target="/content", unzip=True)
+        if downloaded:
+            print("Downloaded via provided slug.")
+    except Exception as e:
+        print("Failed to download provided slug:", e)
+        downloaded = False
+
+# If not provided or failed, search Kaggle for relevant datasets
+if not downloaded:
+    print("Searching Kaggle for datasets matching 'brain mri tumor' ...")
+    try:
+        results = api.datasets_list(search="brain mri tumor", page=1, max_results=20)
+    except Exception as e:
+        print("Kaggle search failed:", e)
+        results = []
+
+    if not results:
+        print("No search results from Kaggle. Please check your kaggle.json credentials and network access.")
+    else:
+        # Show top matches
+        print(f"Found {len(results)} candidates. Showing top 10:")
+        for i, ds in enumerate(results[:10]):
+            print(f"{i+1}. {ds.ref}  (title: {ds.title})")
+        # try first candidate that seems likely
+        chosen = None
+        for ds in results:
+            # heuristic: folder name contains 'brain' and 'mri' or exact dataset id contains 'brain'
+            slug = ds.ref
+            if "brain" in slug.lower() or "mri" in slug.lower():
+                chosen = slug
+                break
+        if not chosen:
+            # default to first result
+            chosen = results[0].ref
+        print("Attempting to download dataset:", chosen)
+        try:
+            downloaded = download_dataset_by_slug(chosen, target="/content", unzip=True)
+            if downloaded:
+                print("Downloaded dataset:", chosen)
+        except Exception as e:
+            print("Automatic download attempt failed:", e)
+            downloaded = False
+
+# If still not downloaded, ask user to input a slug from the printed list
+if not downloaded:
+    print("\nAutomatic download didn't work. If you saw a candidate above, copy its 'owner/dataset-slug' and set KAGGLE_DATASET_SLUG at top.")
+    raise RuntimeError("Dataset download failed. Provide KAGGLE_DATASET_SLUG or upload dataset manually.")
+
+# At this point, Kaggle's download usually creates a zip <dataset-name>.zip or extracts files under /content/
+# Try to locate /content/* that contains both yes/ and no/ subfolders
+def find_dataset_root(search_root="/content"):
+    for root, dirs, files in os.walk(search_root):
+        ds_dirs = set(dirs)
+        if "yes" in ds_dirs and "no" in ds_dirs:
+            return root
+    return None
+
+print("Searching /content for dataset structure (folders 'yes' and 'no') ...")
+time.sleep(1)
+found_root = find_dataset_root("/content")
+if found_root:
+    print("Found dataset root at:", found_root)
+    # move/rename to TARGET_DIR for compatibility
+    if os.path.abspath(found_root) != os.path.abspath(TARGET_DIR):
+        print("Moving dataset to", TARGET_DIR)
+        import shutil
+        if os.path.exists(TARGET_DIR):
+            print("Removing existing TARGET_DIR")
+            shutil.rmtree(TARGET_DIR)
+        shutil.move(found_root, TARGET_DIR)
+else:
+    # Try a common pattern: /content/<dataset-name>/ yes/no
+    possible = [p for p in os.listdir("/content") if os.path.isdir(os.path.join("/content", p))]
+    found = False
+    for p in possible:
+        candidate = os.path.join("/content", p)
+        if os.path.isdir(os.path.join(candidate, "yes")) and os.path.isdir(os.path.join(candidate, "no")):
+            print("Found dataset under:", candidate)
+            import shutil
+            if os.path.exists(TARGET_DIR):
+                shutil.rmtree(TARGET_DIR)
+            shutil.move(candidate, TARGET_DIR)
+            found = True
+            break
+    if not found:
+        # also check root for a zip name -> extracted folder
+        print("Could not locate dataset automatically. Check /content for the downloaded files and ensure 'yes' and 'no' subfolders exist.")
+        raise RuntimeError("Could not auto-locate dataset with 'yes' and 'no' subfolders. Please inspect /content in Files pane.")
+
+print("Dataset prepared at:", TARGET_DIR)
+print("Contents (top-level):", os.listdir(TARGET_DIR)[:20])
+
+# ---------- Now run the loading + training pipeline (same as previous robust script) ----------
+import numpy as np
+import cv2
+import matplotlib.pyplot as plt
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import confusion_matrix, ConfusionMatrixDisplay, accuracy_score, precision_score, recall_score, f1_score, cohen_kappa_score, matthews_corrcoef
+import tensorflow as tf
+from tensorflow.keras import layers, models, callbacks
+
+# helper
+IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
+def is_image_file(filename):
+    ext = os.path.splitext(filename)[1].lower()
+    return ext in IMG_EXTS
+
+def load_images(folder, image_size=(128,128), max_per_class=None):
+    label_map = {'no': 0, 'yes': 1}
+    images = []
+    labels = []
+    for cls_name, cls_idx in label_map.items():
+        cat_folder = os.path.join(folder, cls_name)
+        if not os.path.isdir(cat_folder):
+            print(f"Warning: expected folder not found: {cat_folder} - skipping.")
+            continue
+        count = 0
+        for fname in sorted(os.listdir(cat_folder)):
+            if not is_image_file(fname):
+                continue
+            path = os.path.join(cat_folder, fname)
+            try:
+                img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+                if img is None:
+                    print(f"Warning: could not read {path} - skipping")
+                    continue
+                img = cv2.resize(img, image_size)
+                images.append(img)
+                labels.append(cls_idx)
+                count += 1
+                if max_per_class and count >= max_per_class:
+                    break
+            except Exception as e:
+                print(f"Warning loading {path}: {e}")
+    if len(images) == 0:
+        raise RuntimeError("No images loaded. Check dataset structure (need 'yes' and 'no' subfolders).")
+    X = np.array(images, dtype=np.uint8)
+    y = np.array(labels, dtype=np.int32)
+    return X, y, ['no','yes']
+
+# Load
+X, y, class_names = load_images(TARGET_DIR, image_size=IMAGE_SIZE)
+print(f"Loaded {len(X)} images. Class counts: {np.bincount(y)}")
+
+# Show a few samples
+def show_samples(X,y,classes,per_class=3):
+    import matplotlib.pyplot as plt
+    plt.figure(figsize=(10,4))
+    idx=1
+    for cls_idx, name in enumerate(classes):
+        imgs = X[y==cls_idx]
+        n = min(len(imgs), per_class)
+        for i in range(n):
+            plt.subplot(len(classes), per_class, idx)
+            plt.imshow(imgs[i], cmap='gray'); plt.title(name); plt.axis('off')
+            idx += 1
+        for _ in range(n, per_class):
+            plt.subplot(len(classes), per_class, idx); plt.axis('off'); idx += 1
+    plt.tight_layout(); plt.show()
+
+show_samples(X, y, class_names, per_class=3)
+
+# Preprocess and split
+X = X.astype("float32") / 255.0
+X = np.expand_dims(X, -1)
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, stratify=y, random_state=RANDOM_SEED)
+print("Train:", X_train.shape, y_train.shape, "Test:", X_test.shape, y_test.shape)
+
+# tf.data
+def make_dataset(X,y,batch_size=32,shuffle=True,augment=False):
+    ds = tf.data.Dataset.from_tensor_slices((X,y))
+    if shuffle:
+        ds = ds.shuffle(buffer_size=len(X), seed=RANDOM_SEED)
+    def aug(image,label):
+        image = tf.image.random_flip_left_right(image)
+        image = tf.image.random_flip_up_down(image)
+        k = tf.random.uniform([],0,4,dtype=tf.int32)
+        image = tf.image.rot90(image, k)
+        return image,label
+    if augment:
+        ds = ds.map(lambda im,lab: aug(im,lab), num_parallel_calls=tf.data.AUTOTUNE)
+    ds = ds.batch(batch_size).prefetch(tf.data.AUTOTUNE)
+    return ds
+
+train_ds = make_dataset(X_train, y_train, batch_size=BATCH_SIZE, shuffle=True, augment=True)
+val_ds = make_dataset(X_test, y_test, batch_size=BATCH_SIZE, shuffle=False, augment=False)
+
+# Model
+def build_cnn(input_shape=(128,128,1), num_classes=2):
+    inputs = layers.Input(shape=input_shape)
+    x = layers.Conv2D(32,3,padding='same',activation='relu')(inputs)
+    x = layers.BatchNormalization()(x)
+    x = layers.MaxPooling2D(2)(x)
+    x = layers.Conv2D(64,3,padding='same',activation='relu')(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.MaxPooling2D(2)(x)
+    x = layers.Conv2D(128,3,padding='same',activation='relu')(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.MaxPooling2D(2)(x)
+    x = layers.Flatten()(x)
+    x = layers.Dense(128,activation='relu')(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Dropout(0.4)(x)
+    outputs = layers.Dense(1, activation='sigmoid')(x)
+    model = models.Model(inputs, outputs)
+    model.compile(optimizer='adam', loss='binary_crossentropy', metrics=['accuracy'])
+    return model
+
+model = build_cnn(input_shape=(IMAGE_SIZE[0], IMAGE_SIZE[1],1))
+model.summary()
+
+ckpt="/content/best_mri_model.h5"
+early=callbacks.EarlyStopping(monitor='val_loss', patience=5, restore_best_weights=True)
+mc=callbacks.ModelCheckpoint(ckpt, monitor='val_loss', save_best_only=True)
+reduce_lr=callbacks.ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=3)
+
+history = model.fit(train_ds, epochs=EPOCHS, validation_data=val_ds, callbacks=[early, mc, reduce_lr])
+model.save("/content/final_mri_model.h5")
+print("Saved model to /content/final_mri_model.h5")
+
+# Evaluate & metrics
+y_prob = model.predict(val_ds)
+y_pred = (y_prob.flatten() >= 0.5).astype(int)
+y_true=[]
+for _,labels in val_ds:
+    y_true.extend(labels.numpy().tolist())
+y_true = np.array(y_true, dtype=int)
+minlen = min(len(y_true), len(y_pred))
+y_true, y_pred = y_true[:minlen], y_pred[:minlen]
+
+from sklearn.metrics import confusion_matrix, ConfusionMatrixDisplay, accuracy_score, precision_score, recall_score, f1_score, cohen_kappa_score, matthews_corrcoef
+cm = confusion_matrix(y_true, y_pred, labels=[0,1])
+disp = ConfusionMatrixDisplay(cm, display_labels=['no','yes'])
+import matplotlib.pyplot as plt
+fig,ax = plt.subplots(figsize=(5,5))
+disp.plot(ax=ax, cmap='Blues'); plt.title("Confusion Matrix"); plt.show()
+
+print("Accuracy:", accuracy_score(y_true, y_pred))
+print("Precision (macro):", precision_score(y_true, y_pred, average='macro', zero_division=0))
+print("Recall (macro):", recall_score(y_true, y_pred, average='macro', zero_division=0))
+print("F1 (macro):", f1_score(y_true, y_pred, average='macro', zero_division=0))
+print("Cohen Kappa:", cohen_kappa_score(y_true, y_pred))
+print("Matthews CC:", matthews_corrcoef(y_true, y_pred))
+
+print("Done. If anything fails, paste the new traceback here and I'll patch it.")
